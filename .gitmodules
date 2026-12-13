@@ -1,0 +1,3 @@
+[submodule "5gc-deployments"]
+	path = 5gc-deployments
+	url = git@github.com:hackeryounow/5gc-deployments.git
