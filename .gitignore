@@ -9,3 +9,8 @@ sync_push.sh
 *~
 .DS_Store
 src
+.kx
+pcaps
+
+# Cloned at use time by skills/sbi-analyzer (own git repo, never vendored/gitlinked)
+/sbi-analyzer/
