@@ -205,6 +205,75 @@ explicit user-approved compose edit; never edit source inside repos or hot-patch
 3. Leave `TestConnectivity` non-fatal and `AutoReRegistration: false`; validate on `4.3.0-vowifi` with
    the two-pool + two-VRF + two-ping pass criteria above.
 
+## SD-Core 6.2.0 Kubernetes (T10 — UERANSIM K8s pods)
+
+### Manifest, topology and image
+
+- **Manifest**: `5gc-deployments/ueransim/sdcore/ueransim.yaml` (owned by `ue-test`; `sdcore/6.2.0/` is core-only).
+  Holds `ConfigMap ueransim-config` (`gnb.yaml`, `ue.yaml`), bare Pod `ueransim` (`gnb`+`ue` containers sharing one
+  netns) and bare Pod `dn` in namespace `sdcore-5g`. Apply AFTER Helm created NADs `access-net`/`core-net`, from repo root:
+  ```bash
+  kubectl -n sdcore-5g delete pod ueransim dn --ignore-not-found --wait=true   # required after any YAML/ConfigMap edit
+  kubectl apply -f 5gc-deployments/ueransim/sdcore/ueransim.yaml
+  kubectl -n sdcore-5g wait --for=condition=Ready pod/ueransim pod/dn --timeout=120s
+  ```
+  Bare Pods cannot change `args` or Multus annotations in place (`kubectl apply` leaves them unchanged), and mounted
+  ConfigMaps refresh only on pod restart — always recreate pods via delete + apply. Do NOT start Docker UERANSIM chains.
+- **Pod `ueransim`** (image `docker.io/library/docker_ueransim:v3.2.8`, `IfNotPresent`; `ue` container `privileged: true`):
+  - `eth0` (Flannel IP from `status.podIP` via downward API `POD_IP`) carries N2 to Service `amf:38412`; container start
+    runs `sed "s/__POD_IP__/$POD_IP/g"` on ConfigMap `gnb.yaml`/`ue.yaml` so `linkIp`, `ngapIp`, `gnbSearchList` use pod IP.
+  - `net1` on NAD `access-net` (`172.22.0.11/24`, MAC `02:00:00:00:fc:0b`, `gtpIp` in `gnb.yaml`): macvlan `bridge` on host
+    `n3-dummy`, L2-adjacent to UPF `access` `172.22.0.3/24`. `gnb` runs `/UERANSIM/build/nr-gnb`, `ue` runs `nr-ue`.
+- **Pod `dn`** (same image, `NET_ADMIN` capability): external Data Network on N6 — `net1` on NAD `core-net` with
+  `172.22.1.1/24` (= UPF `core.gateway`) and MAC `02:00:00:00:fa:01`, then `sleep infinity`. Its `args` run:
+  `ip route replace 10.60.0.0/24 via 172.22.1.3 dev net1 && iptables -t nat -A POSTROUTING -s 10.60.0.0/24 -o eth0 -j MASQUERADE`.
+  - Return route `10.60.0.0/24 via 172.22.1.3` lives in `dn` (external DN), NOT in UPF; UPF uses BESS `route_control.py`.
+  - **MASQUERADE on `dn` `eth0` is required for Internet (`8.8.8.8`)**: without it `dn` forwards un-NATed `10.60.0.x` out
+    `eth0` and host K8s/WAN drops it (N3/N6 still pass while Internet ping is 100% loss). With it: UE → GTP-U → UPF `core`
+    → `dn` `net1` → SNAT to `dn` Flannel IP on `eth0` → host/Flannel NAT → Internet, replies reverse. SimApp
+    `dns-primary: 8.8.8.8` only advertises a DNS IP in PCO — SD-Core itself does no NAT.
+- **Pinned MACs and `values.yaml` consistency**: BESS `route_control.py` never updates a learned MAC for an unchanged IP,
+  so keep pinned MACs `02:00:00:00:fc:0b` (gNB `net1`) and `02:00:00:00:fa:01` (`dn` `net1`) — recreating `dn`/`ueransim`
+  then never requires `upf-0` restart. Keep IPs/MACs/pool consistent with `5gc-deployments/sdcore/6.2.0/values.yaml`
+  (`access.gateway` `172.22.0.11`, `core.gateway` `172.22.1.1`, UPF `core` `172.22.1.3`, UE pool `10.60.0.0/24`).
+- **Fresh containerd image load**: `docker_ueransim:v3.2.8` is not on Docker Hub; anonymous SWR pull into `k8s.io` (no Docker):
+  ```bash
+  ctr -n k8s.io images pull swr.cn-north-4.myhuaweicloud.com/cn_5gc/docker_ueransim:v3.2.8
+  ctr -n k8s.io images tag --force swr.cn-north-4.myhuaweicloud.com/cn_5gc/docker_ueransim:v3.2.8 docker.io/library/docker_ueransim:v3.2.8
+  ```
+
+### Parameters and policy routing
+
+- **`gnb.yaml` / `ue.yaml`** (full values in `ueransim.yaml` ConfigMap): PLMN `208`/`93`, TAC `1`, slice `sst 0x01, sd 0x010203`,
+  `ignoreStreamIds: true`, NCI `0x000000010`; UE `supi: imsi-208930100007500` (SimApp provisions `...7500`–`...7509`),
+  key/OPC matching `values.yaml` (`opType: OPC`), APN/DNN `internet`. Never run T1/T1d against SD-Core.
+- **UE pool**: `ue-ip-pool: "10.60.0.1/24"` → SMF subnet `10.60.0.0/24` offset 1 (`10.60.0.1` first). `nr-ue` puts
+  `10.60.0.x/16` on `uesimtun0` (normal UERANSIM `/16` behavior; DN routes `/24`). Offsets advance across unexpired
+  sessions (`10.60.0.29` etc.) — pass does not depend on getting `.1` (SMF-only restart resets to `.1`, approval required).
+- **Why `-I uesimtun0` is mandatory**: `nr-ue` leaves main default via `eth0` and adds rule `from <ue-ip> lookup rt_uesimtun0`
+  (`default dev uesimtun0 scope link`). Plain `ping 8.8.8.8` uses source `eth0` → Flannel → Internet (`ttl=102`, false
+  positive with 0% 5G involvement). `ping -I uesimtun0` binds source `<ue-ip>` (`from <ue-ip> uesimtun0`, `ttl=101`) →
+  `rt_uesimtun0` → GTP-U → UPF → DN NAT. Route check: `kubectl -n sdcore-5g exec ueransim -c ue -- ip route get 8.8.8.8 from <ue-ip>`.
+
+### Diagnostics (only when main ping fails), capture and verified baseline
+
+- **Logs on failure**: `kubectl -n sdcore-5g logs ueransim -c gnb --tail=20` (expect `NG Setup procedure is successful`) and
+  `-c ue --tail=30` (expect `Initial Registration is successful`, `PDU Session establishment is successful PSI[1]`).
+  `PDU Session Establishment Reject ... REQUEST_REJECTED_UNSPECIFIED` + SMF `cause [72]` / `pfcp-agent` `no association found`
+  = lost PFCP association → use `core-deploy` reference.md PFCP recovery (`smf` first, `upf-adapter` last, user approval
+  required), then recreate `ueransim`/`dn` pods.
+- **Hop isolation** (run only after `ping -I uesimtun0 -c 5 8.8.8.8` fails; MTU check uses `-s 1372 -M do` for 1400B DF):
+  - N3 L2 direct: `kubectl -n sdcore-5g exec ueransim -c gnb -- ping -I 172.22.0.11 -c 3 172.22.0.3`
+  - Tunnel to DN only (skips DN NAT/WAN): `kubectl -n sdcore-5g exec ueransim -c ue -- ping -I uesimtun0 -c 3 172.22.1.1`
+  - Reverse DN→UE: `kubectl -n sdcore-5g exec dn -- ping -c 3 <ue-ip>`
+  - N6 OK but `8.8.8.8` fails → DN MASQUERADE missing or host/WAN NAT issue; N6 fails with N3 OK → SMF/UPF PFCP session issue.
+- **Packet capture**: host `scripts/capture.sh start` (`tcpdump -i any`) captures Flannel N2 SCTP `38412` / SBI, but **misses N3
+  GTP-U `2152`**: gNB↔UPF macvlan `bridge` peers on `n3-dummy` switch frames in-kernel without host NIC transmission. Neither
+  `docker_ueransim` nor `upf-bess` ships `tcpdump` — prove N3 via `-I uesimtun0` ping + gNB/UE/SMF logs, not host `2152` pcap.
+- **Verified baseline (2026-12-31, Helm rev 4, K8s `v1.38.0`)**: UE registered on `10.60.0.1`, `ping -I uesimtun0 -c 5 8.8.8.8`
+  `5/5` `0% loss` (`from 10.60.0.1 uesimtun0`, `ttl=101`, avg `188.7 ms`); N3, N6, 1400B DF and DN→UE pings also `0% loss`;
+  `detect-env.sh entry` → `sdcore/6.2.0` exit `0`.
+
 ## Provisioning (T1 / T1d — coresimrunner)
 
 **Full CLI only.** Every parameter is passed on the command line; omitted flags fall back to

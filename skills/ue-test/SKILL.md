@@ -1,14 +1,15 @@
 ---
 name: ue-test
-description: Run terminal/UE-level tests against the CURRENTLY RUNNING 4G/5G core. The input is the TEST TYPE (entry / vonr / volte / sms), NOT the core network - detect the running environment from docker compose labels, derive its capability from the running NFs, then route to the matching terminal. Standard network entry uses UERANSIM (5G SA), the srsRAN srslte ZMQ chain (LTE/4G, srsEPC), or n3iwue over N3IWF (free5gc N3IWF / 4.3.0-vowifi VoWiFi); VoNR/VoLTE voice and SMS over IMS use coresimrunner on free5gc/open5gs. Subscription provisioning also via coresimrunner. If the running environment cannot support the requested test, print that it is unsupported and stop. Outputs a per-item pass/fail checklist table with checkmarks and supports running any single item. Use when the user asks to test network entry, attach, registration, VoNR, VoLTE, dial, voice, or SMS/message.
+description: Run terminal/UE-level tests against the CURRENTLY RUNNING 4G/5G core. The input is the TEST TYPE (entry / vonr / volte / sms), NOT the core network - detect the running environment from docker compose labels or Kubernetes namespace sdcore-5g, derive its capability from the running NFs, then route to the matching terminal. Standard network entry uses UERANSIM (5G SA Docker chains, or SD-Core Kubernetes T10), the srsRAN srslte ZMQ chain (LTE/4G, srsEPC), or n3iwue over N3IWF (free5gc N3IWF / 4.3.0-vowifi VoWiFi); VoNR/VoLTE voice and SMS over IMS use coresimrunner on free5gc/open5gs. Subscription provisioning also via coresimrunner (SD-Core SimApp self-provisions). If the running environment cannot support the requested test, print that it is unsupported and stop. Outputs a per-item pass/fail checklist table with checkmarks and supports running any single item. Use when the user asks to test network entry, attach, registration, VoNR, VoLTE, dial, voice, or SMS/message.
 ---
 
 # Terminal Testing against 4G/5G Cores
 
 ## Prerequisites
 
-- Core deployed and verified via the `core-deploy` skill; confirm `docker ps` and
-  `ss -lntp | grep -E '38412|36412'`.
+- Core deployed and verified via the `core-deploy` skill: Docker cores via `docker ps` and
+  `ss -lntp | grep -E '38412|36412'`; Kubernetes SD-Core via `kubectl -n sdcore-5g get pods`
+  (`KUBECONFIG=/etc/kubernetes/admin.conf` + `/usr/bin/kubectl` if shadowed; no host 38412).
 - Terminal chains: srsRAN from `5gc-deployments/srslte/` (compose + `env/<target>.env`; srsepc has a
   self-contained compose), UERANSIM from `5gc-deployments/ueransim/<core>/`. `n3iwue` runs in the core
   compose's own `n3iwue` container (no chain compose). Assets, configs and per-target IPs:
@@ -31,7 +32,7 @@ environment first, then decide whether it can run the requested test.
 | `volte` | VoLTE / 4G voice / 4G dial / 4G call | IMS voice over 4G (IMS PDN + SIP REGISTER + INVITE) |
 | `sms` | message / SMS / MO SMS | SMS over IMS (TS 24.341), no voice call |
 
-Optional modifiers: an **item ID** (T1..T9) to run a single step; an explicit **RAT or terminal** name
+Optional modifiers: an **item ID** (T1..T10) to run a single step; an explicit **RAT or terminal** name
 (overrides the routing below); an explicit **target** (honoured only when the user names one — otherwise
 detect). No test type named → default to `entry`. ENDC/NR bring-up via srslte remains T4 (⚠️ known gaps).
 
@@ -43,7 +44,8 @@ Run the detector with the **test type** as its only argument:
 bash skills/ue-test/scripts/detect-env.sh <entry|vonr|volte|sms>
 ```
 
-It prints the detected core identity on stdout and exits with a code you MUST honour:
+It probes Docker compose cores AND Kubernetes SD-Core (namespace `sdcore-5g` → identity `sdcore/6.2.0`),
+prints the detected core identity on stdout, and exits with a code you MUST honour:
 
 | Exit | Meaning | Action |
 |---|---|---|
@@ -52,9 +54,9 @@ It prints the detected core identity on stdout and exits with a code you MUST ho
 | `3` | several running cores support it | it printed the list — **ask** the user which one |
 | `4` | no core running at all | point at `core-deploy` — **STOP**, never deploy a core yourself |
 
-Under the hood it reads the compose `working_dir` label, which ends in
-`5gc-deployments/<vendor>/<dir>` — that suffix **is** the target identity (same vocabulary as
-core-deploy). Never guess from image names. To inspect manually:
+It reads Docker compose `working_dir` labels (`5gc-deployments/<vendor>/<dir>`), or Ready K8s Deployment/StatefulSet
+NFs in `sdcore-5g` (`deploy/smf` required; bare test pods ignored) → `sdcore/6.2.0` — never guess from image names.
+To inspect Docker candidates manually (`kubectl -n sdcore-5g get deploy,statefulset` for K8s):
 
 ```bash
 docker ps --format '{{.Names}}' | while read -r n; do
@@ -96,6 +98,7 @@ satisfy 4G entry. It has no IMS at all, so `vonr`/`volte`/`sms` stay unsupported
 | Test type | Needs | Terminal / tool | Item |
 |---|---|---|---|
 | `entry` on free5gc with `n3iwf` + `n3iwue` running (`4.3.0-vowifi`, `4.2.3-n3iwf`, or explicit `n3iwue` modifier) | N3IWF / VoWiFi entry | **n3iwue** (core compose container `n3iwue`) | T9 |
+| `entry` on Kubernetes SD-Core (`sdcore/6.2.0`) | 5G SA entry in ns `sdcore-5g` | UERANSIM K8s bare pods (`ueransim/sdcore/`) | **T10** (no T1) |
 | `entry` on a 5G core (NR RAN, no N3IWF route above) | 5G SA entry | UERANSIM (`ueransim/<core>/`) | T1 → T5 |
 | `entry` on a 4G core | 4G entry | srsRAN srslte chain | T1 → T2 (open5gs) / T3 (srsepc) |
 | `vonr` | 5G SA entry + IMS voice | **coresimrunner** `--mode vonr` | T6 |
@@ -107,6 +110,8 @@ is set; `--skip-call` suppresses the voice call. Pick `vonr` on a 5G core, `volt
 coresimrunner drives **free5gc and open5gs only** — never OAI or srsEPC (no WebUI, no IMS). `n3iwue` (T9)
 drives NWu over N3IWF — never start srslte/UERANSIM chains for it, and never substitute coresimrunner
 `vonr`/`sms` on `4.3.0-vowifi` (those use NR RAN, not NWu, and `n3iwue` has no SIP client).
+On `sdcore/6.2.0` (K8s): `entry` goes straight to **T10** (skip T1/T1d and Docker UE chains — SimApp pre-provisions);
+`vonr`/`volte`/`sms` are unsupported (no IMS) → exit 2 as `⚠️ N/A`.
 
 Reference matrix (what the curated stacks actually contain — always re-confirm against Step 2):
 
@@ -121,6 +126,7 @@ Reference matrix (what the curated stacks actually contain — always re-confirm
 | `open5gs/vowifi-2.8.1` | ✅ 4G | ❌ no AMF | ✅ verified | ✅ via volte |
 | `oai/*` | ✅ 5G (`oai-amf`/`oai-smf`/`oai-upf`) | ❌ | ❌ | ❌ |
 | `srsepc` | ✅ 4G (monolithic `srsepc`) | ❌ | ❌ | ❌ |
+| `sdcore/6.2.0` (K8s ns `sdcore-5g`) | ✅ 5G via T10 (K8s UERANSIM) | ❌ no IMS | ❌ | ❌ |
 
 ### Step 3 — Unsupported environment: print and STOP
 
@@ -146,6 +152,7 @@ In the result checklist this is `⚠️ N/A` with the reason — never `❌ fail
 | UERANSIM (NR) | **5G default** — 5G SA registration + PDU session + data path | `ueransim/<core>/nr-gnb.yaml` + `nr-ue.yaml` (containers `nr_gnb`/`nr_ue`, image `docker_ueransim:v3.2.8`); `ueransim/oai/docker-compose-ueransim-vpp.yaml`; free5gc also ships a built-in `ueransim` container |
 | coresimrunner | Provisioning (T1/T1d) **and IMS testing** — VoNR (T6), VoLTE (T7), SMS over IMS (T8). free5gc/open5gs only. Runs as a **host process**, no chain containers | full CLI flags (a packaged base env still supplies `AMF`/template keys); per-target parameter table in reference.md |
 | n3iwue (free5GC NWu UE) | **N3IWF / VoWiFi entry over NWu** — T9: `4.3.0-vowifi` simultaneous Internet + IMS PDU sessions, `4.2.3-n3iwf` standalone Internet only. No SIP/RTP client | idle container `n3iwue` (`free5gc/n3iwue:latest`) in the core compose; binary `/n3iwue/n3iwue`, config `/n3iwue/config/n3ue.yaml` bind-mounted from `n3uecfg.yaml` |
+| UERANSIM on Kubernetes (SD-Core) | **5G SA entry + data path on SD-Core K8s** — T10 only | `ueransim/sdcore/ueransim.yaml`: bare Pods `ueransim` (`gnb`+`ue`) and `dn` on NADs `access-net`/`core-net`, image `docker_ueransim:v3.2.8` |
 
 ## Test Catalog
 
@@ -206,6 +213,11 @@ In the result checklist this is `⚠️ N/A` with the reason — never `❌ fail
     - NAS Registration Accept, **one** `internet` PDU session (`10.60.0.0/16`, slice `1-010203`) on `gretun-id-*-1` (`vrf-pdu-1`); `docker exec n3iwue ping -I <gretun-iface> -c 3 8.8.8.8` → 0% loss. No `ims` session expected (SMF/UPF have no `ims` DNN).
   - Exact parameters, log/link mapping, SQN write-back and cleanup: [reference.md](reference.md).
 
+**(T10) SD-Core Kubernetes entry + 5G user-plane (single-ping pass)** — `sdcore/6.2.0` (`kubectl -n sdcore-5g`).
+  - Prereq: SD-Core core Ready via `core-deploy` (`upf-0` `4/4`); skip T1 (SimApp pre-provisioned). On fresh containerd load `docker_ueransim:v3.2.8` via `ctr` first ([reference.md](reference.md)).
+  - From repo root (NADs `access-net`/`core-net` must exist from Helm): `kubectl apply -f 5gc-deployments/ueransim/sdcore/ueransim.yaml && kubectl -n sdcore-5g wait --for=condition=Ready pod/ueransim pod/dn --timeout=120s`. After YAML/ConfigMap changes delete bare pods first (`kubectl -n sdcore-5g delete pod ueransim dn --ignore-not-found --wait=true`).
+  - Pass — ONE command suffices (`-I uesimtun0` mandatory, unbound ping exits Flannel `eth0`): `kubectl -n sdcore-5g exec ueransim -c ue -- ping -I uesimtun0 -c 5 8.8.8.8` → `5 received`, `0% packet loss`. If it fails right after Ready, wait ~15 s and retry once; triage: [reference.md](reference.md).
+
 IMS items (T6/T7/T8) run as a **host process** — do not start the srslte/UERANSIM chains for them.
 
 - The IMS subscriber must already exist: open5gs via T1 `--enable-ims`; on free5gc `--enable-ims` is a
@@ -239,7 +251,8 @@ docker logs mme | tail -5               # "Attach complete (imsi ...)"
   degraded, report and stop (repair only on request).
 - **Tear down the chain afterwards**, leaving the core as found: srsRAN
   `docker compose -f docker-compose-srsran-4g.yaml down`; UERANSIM
-  `docker compose -f nr-ue.yaml down && docker compose -f nr-gnb.yaml down`.
+  `docker compose -f nr-ue.yaml down && docker compose -f nr-gnb.yaml down`;
+  T10: `kubectl -n sdcore-5g delete pod ueransim dn` (bare test/DN pods only — never `helm uninstall` or restart NFs unless asked).
 - **T6/T7/T8 run on the host** (no chain containers) — nothing to tear down; keep provisioned
   subscribers unless asked to remove them.
 - **T9 cleanup** (leave the core `n3iwue` container running idle at `sleep infinity`):
@@ -312,6 +325,12 @@ state the requested test type. An unsupported environment is ⚠️ N/A, never �
 - T9 PDU session rejected / `UE IP pool exhausted` in SMF — `gtp5g` missing on host or UPF restarted after
   SMF (`forwarder: gtp5g` on both `4.3.0-vowifi` and `4.2.3-n3iwf`); deployment-side fix is in `core-deploy`
   reference.md (`gtp5g` + UPF restart + SMF restart). Do not restart NFs without user approval.
+- T10 plain `ping 8.8.8.8` works but `ping -I uesimtun0 8.8.8.8` fails — unbound ping uses `eth0` source IP
+  and exits Flannel; judge ONLY `-I uesimtun0` pings (details in reference.md).
+- T10 PDU Session Establishment Reject / SMF `cause [72]` — PFCP association lost (`pfcp-agent` 15 s idle timeout).
+  Deployment-side fix in `core-deploy` reference.md (`smf` first, `upf-adapter` last, only with user approval), then recreate `ueransim`/`dn`.
+- T10 `ContainerCreating` — NADs `access-net`/`core-net` missing (apply T10 manifest after Helm) or host
+  `n3-dummy`/`n6-dummy` missing after reboot (`5gc-deployments/sdcore/6.2.0/host-n3-n6-dummy.sh`).
 
 ## Notes
 

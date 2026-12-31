@@ -1,17 +1,18 @@
 ---
 name: core-deploy
-description: Deploy 5G/4G core network test environments from the curated compose collection under the repository's 5gc-deployments/ tree - OAI CN5G, free5GC, Open5GS 5G VoNR, Open5GS 4G VoLTE, Open5GS 4G VoWiFi, and srsEPC. Use when the user asks to deploy, start, bring up, switch, or tear down a 5G/4G core, optionally pinning a version or scenario (e.g. open5gs 2.7.7, free5gc 4.3.0, vowifi 2.8.1).
+description: Deploy 5G/4G core network test environments from the curated assets under the repository's 5gc-deployments/ tree - OAI CN5G, free5GC, Open5GS 5G VoNR, Open5GS 4G VoLTE, Open5GS 4G VoWiFi, srsEPC (Docker compose), and SD-Core 6.2.0 (Kubernetes Helm, K8s bring-up via install-k8s.sh when needed). Use when the user asks to deploy, start, bring up, switch, or tear down a 5G/4G core, bring up K8s, or pin a version/scenario (e.g. open5gs 2.7.7, free5gc 4.3.0, vowifi 2.8.1, sdcore 6.2.0).
 ---
 
 # 5G/EPC Core Environment Deployment
 
 ## Ground Rules
 
-1. **Only use compose files from `5gc-deployments/<vendor>/<dir>/`.** Write every path **relative to the
+1. **Only use curated assets from `5gc-deployments/<vendor>/<dir>/`** (compose files for Docker stacks;
+   official Helm chart plus the version dir's `values.yaml`/manifests for SD-Core). Write every path **relative to the
    repository root** — this tree gets cloned to different locations, so never hard-code an absolute clone
    path (no `/root/...`, no `/home/<user>/...`). When an absolute form is unavoidable (a tool that will not
    take a relative path), resolve it at run time: `REPO=$(git rev-parse --show-toplevel)` and then
-   `"$REPO/5gc-deployments/..."`. Never improvise with compose files found elsewhere on the host.
+   `"$REPO/5gc-deployments/..."`. Never improvise with compose files or Helm values found elsewhere on the host.
 2. **One stack per family at a time.** All Open5GS scenarios share the network name `docker_open5gs_default`
    (172.22.0.0/24); all free5GC versions share bridge `br-free5gc` + subnet 10.100.200.0/24; OAI shares
    `demo-oai-public-net` (172.20.0.0/16). free5GC versions additionally share container names.
@@ -26,8 +27,8 @@ description: Deploy 5G/4G core network test environments from the curated compos
 7. **Deployment only — terminal testing lives in `ue-test`.** Never inline UE/RAN simulator bring-up
    commands, attach verification or data-path tests here, even "for convenience". Core stacks start
    WITHOUT terminal containers (some free5GC stacks ship an idle UE container — leave it idle); state
-   that boundary and point at the `ue-test` item (T2/T3/T5/T9) instead of naming or invoking the
-   terminal chains or UE commands.
+   that boundary and point at the `ue-test` item (T2/T3/T5/T9, or T10 for SD-Core on Kubernetes)
+   instead of naming or invoking the terminal chains/manifests or UE commands.
 
 ## Invocation Inputs
 
@@ -47,6 +48,7 @@ exists (`ls 5gc-deployments/<vendor>/`) and ask — never guess or improvise a p
 | `oai 2.2.0` / `2.2.1` / `2.2.1-tls` / `develop` | `oai/<version>` |
 | `free5gc 4.2.2` / `4.2.3` (variants `-n3iwf`/`-ulcl`) / `4.3.0` (variants `-vonr`/`-vowifi`) / `latest` | `free5gc/<version>` |
 | `srsepc` | `srsepc/` (versionless) |
+| `sdcore 6.2.0` | `sdcore/6.2.0` (Kubernetes Helm — see SD-Core workflow below) |
 
 Scenario keywords may come first or last (`vowifi 2.8.1` ≡ `open5gs vowifi 2.8.1`). Teardown/switch
 requests accept the same inputs.
@@ -73,6 +75,14 @@ Work from the scenario directory (`cd` first). WebUI URLs are host-published.
 | free5GC 4.3.0 VoWiFi (N3IWF + Kamailio v6.1.6) | `free5gc/4.3.0-vowifi` | `docker-compose.yaml` | `docker compose up -d` | WebUI `:5000`, N3IWF `10.100.200.15` (IKE 500/4500), P-CSCF `10.100.200.27:5060`, pyHSS `10.100.200.24:8080` (no host publish); pools `internet` `10.60.0.0/16` + `ims` `10.62.0.0/16`; host `gtp5g` module required; `n3iwue` testing → `ue-test` T9 |
 | free5GC other versions | `free5gc/4.2.2`, `free5gc/4.2.3`, `free5gc/4.2.3-n3iwf`, `free5gc/4.2.3-ulcl`, `free5gc/latest` | `docker-compose.yaml` | `docker compose up -d` | see reference.md |
 | srsEPC (standalone 4G EPC) | `srsepc/` | `docker-compose.yaml` (EPC core ONLY — no RAN containers) | `docker compose up -d` | MME `172.23.0.10:36412`, net `srs_epc_net` 172.23.0.0/24; UE pool `10.60.0.0/24`; RAN/UE chain → ue-test T3 |
+
+## Kubernetes Bring-Up (before SD-Core)
+
+SD-Core needs K8s (containerd CRI, no Docker) + Flannel + Multus + Helm running first. Details: [reference.md](reference.md).
+
+- **Cluster already Ready**: node `Ready`, `kube-flannel` and `kube-multus` DaemonSets Running, `helm version` OK → skip `install-k8s.sh` (never re-run `kubeadm init`). Use `/usr/bin/kubectl` with `KUBECONFIG=/etc/kubernetes/admin.conf` if a stale `/usr/local/bin/kubectl` shadows apt's client.
+- **Empty host**: `sudo 5gc-deployments/orchestrator/install-k8s.sh <node-ip>` — containerd, K8s v1.38, Flannel `10.244.0.0/16`, local patched Multus `5gc-deployments/orchestrator/multus-daemonset-thick.yml` (never upstream Multus) and Helm v4.3.3.
+- **Host macvlan parents**: `5gc-deployments/sdcore/6.2.0/host-n3-n6-dummy.sh` creates `n3-dummy`/`n6-dummy` (UPF macvlan parents, single-node only) — run before `upf-0` starts and after every host reboot.
 
 ## Deployment Workflows
 
@@ -137,6 +147,27 @@ one MASQUERADE rule in the srsepc netns — no host route/firewall/sidecar); dep
 `docker logs srsepc` → `[sgi-nat] MASQUERADE ... installed`. Subscribers: `user_db.csv` (pre-seeded
 `ue2`), append rows + `docker compose restart srsepc`. Mechanism and credentials: reference.md.
 
+### SD-Core 6.2.0 (Kubernetes Helm — core only)
+
+Prereq: K8s bring-up above. Run from `5gc-deployments/sdcore/6.2.0` (namespace MUST be `sdcore-5g` — MongoDB URL in `values.yaml`):
+
+```bash
+cd 5gc-deployments/sdcore/6.2.0
+./host-n3-n6-dummy.sh
+kubectl apply -f mongodb-external.yaml
+kubectl -n sdcore-5g wait --for=condition=complete job/mongodb-rs-init --timeout=180s
+kubectl -n sdcore-5g logs job/mongodb-rs-init   # must print: MongoDB rs0 is PRIMARY
+
+helm upgrade --install sdcore-5g oci://ghcr.io/omec-project/sd-core \
+  --version 6.2.0 -n sdcore-5g -f values.yaml
+kubectl -n sdcore-5g rollout status statefulset/upf --timeout=300s
+```
+
+- **Core only, no terminal containers**: `values.yaml` already provisions SimApp subscribers and pool `10.60.0.1/24` — never apply terminal/DN manifests here; `entry` tests belong to `ue-test` T10.
+- **Fresh containerd**: if Docker Hub `mongo:6.0` pull is slow/blocked, preload it from SWR via `ctr` before applying MongoDB (commands in reference.md). Helm OCI pull uses direct `ghcr.io` HTTPS (not the containerd mirror).
+- **PFCP caution**: never restart NFs without user approval. If SMF loses PFCP (`no association found`, cause 72) after a restart/timeout, apply reference.md PFCP recovery (`smf` first, `upf-adapter` last).
+- **Teardown (core only)**: `helm uninstall sdcore-5g -n sdcore-5g` and `kubectl delete -f mongodb-external.yaml` (from `5gc-deployments/sdcore/6.2.0`).
+
 ## Post-Deploy Verification
 
 1. `docker compose -f <yaml> ps` — all services `Up` (free5GC `tngf` exited = OK where present; OAI mysql healthy).
@@ -144,7 +175,8 @@ one MASQUERADE rule in the srsepc netns — no host route/firewall/sidecar); dep
    (Open5GS NF logs also stream into the scenario `./log/` directory).
 3. WebUI reachable: `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9999` (Open5GS) or `:5000` (free5GC).
 4. NGAP/S1-MME listening on the host: `ss -lntp | grep -E '38412|36412'` (published by open5gs/OAI/
-   free5GC; srsepc binds inside `srs_epc_net` only — check `docker logs srsepc` instead).
+   free5GC; srsepc binds inside `srs_epc_net` only — check `docker logs srsepc`; SD-Core on K8s binds Service/pod
+   IPs, not host — check `kubectl -n sdcore-5g get pods`: 12 Deployments `1/1`, `upf-0` `4/4`, `mongodb-0` `1/1`).
 5. Hand over functional checks to the `ue-test` skill.
 
 ## Details & Troubleshooting

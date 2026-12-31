@@ -124,6 +124,46 @@ are terminal assets — driving them is `ue-test` T5 / T9, not a deployment step
   `ue2,mil,001010123456780,00112233445566778899aabbccddeeff,opc,63bfa50ee6523365ff14c1f45f88737d,8000,7,dynamic`.
   Add rows, mirror creds into `.env` (`UE1_*`), then `docker compose restart srsepc`.
 
+## Kubernetes & SD-Core 6.2.0 (`sdcore/6.2.0`)
+
+### K8s bring-up (`5gc-deployments/orchestrator/install-k8s.sh`)
+
+- **Scope / env**: single-node Ubuntu 22.04 first-boot installer, containerd CRI only (Docker untouched); never re-run `kubeadm init` on an initialized `/etc/kubernetes`. Arg `apiserver-advertise-address` defaults to source IP of route to `223.5.5.5` (pass `<node-ip>` on multi-NIC hosts). Env overrides: `HELM_VERSION` (`v4.3.3`), `IMAGE_REPO` (`registry.cn-hangzhou.aliyuncs.com/google_containers`, also `pause:3.10.2`), `K8S_DEB_URL` (`https://pkgs.k8s.io/core:/stable:/v1.38/deb`).
+- **containerd / network**: regenerated config with `SystemdCgroup=true`, `config_path="/etc/containerd/certs.d"` and `ghcr.io` mirror `https://ghcr.nju.edu.cn` (`hosts.toml`); swap off + fstab commented; `br_netfilter`/`ip_forward` sysctl; Flannel `10.244.0.0/16`, service CIDR `10.96.0.0/12`, control-plane taint removed; `admin.conf` copied to `/root/.kube/config`.
+- **Multus thick (local manifest only)**: applies `5gc-deployments/orchestrator/multus-daemonset-thick.yml` (`kube-multus` limit `memory: 1Gi`, no CPU limit; init `cp` + `mv -f` of `multus-shim`/`passthru`). Upstream thick (`50Mi`/`100m` limits) runs delegate CNI plugins in its own cgroup → OOM kills under parallel pod creation, and plain `cp` hits `ETXTBSY`. Never substitute upstream YAML.
+- **Helm & kubectl**: `get-helm-4` installs `/usr/local/bin/helm`. Use `/usr/bin/kubectl` + `KUBECONFIG=/etc/kubernetes/admin.conf` only on hosts where a stale `/usr/local/bin/kubectl` shadows apt's client.
+- **Preload `mongo:6.0` into containerd `k8s.io`** (optional when Docker Hub pull is slow/blocked; anonymous SWR pull, no Docker needed):
+  ```bash
+  ctr -n k8s.io images pull swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/mongo:6.0
+  ctr -n k8s.io images tag --force swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/mongo:6.0 docker.io/library/mongo:6.0
+  ```
+
+### SD-Core 6.2.0 core details
+
+- **Core files** in `5gc-deployments/sdcore/6.2.0`: `values.yaml` (overrides official unmodified OCI chart `oci://ghcr.io/omec-project/sd-core` `6.2.0`), `mongodb-external.yaml` (`mongo:6.0` StatefulSet `mongodb` + headless Service, replica set `rs0` on `emptyDir` — no PVC — and Job `mongodb-rs-init`), `host-n3-n6-dummy.sh`. Full design rationale (why pinned MACs, separate dummy parents, `ran.subnet`, GARP off) and manual checks: `5gc-deployments/sdcore/6.2.0/README.md`; automated UE tests belong to `ue-test` T10.
+- **Ready state**: 12 Deployments `1/1` (`af amf ausf nrf nssf pcf simapp smf udm udr upf-adapter webui`), `upf-0` `4/4` (`bessd routectl web pfcp-agent`), `mongodb-0` `1/1`. N2 (`amf:38412/sctp`) and SBI (`https://nrf:29510`, chart TLS) bind pod/Service IPs on Flannel `eth0` (`10.244.0.0/16`), NOT host ports. SMF PFCP rides `upf-adapter` (`enableUPFAdapter: true`) to `Service upf:8805`. Helm OCI pull uses direct `ghcr.io` HTTPS (not the containerd mirror).
+- **N3 / N6 / UPF values contract** (gateways must match `ue-test` T10 peer IPs):
+  - N3 NAD `access-net` (`macvlan bridge` on `n3-dummy`, `172.22.0.0/24`): UPF `access` `172.22.0.3/24` MAC `02:00:00:00:fc:03`, `access.gateway: 172.22.0.11`.
+  - N6 NAD `core-net` (`macvlan bridge` on `n6-dummy`, `172.22.1.0/24`): UPF `core` `172.22.1.3/24` MAC `02:00:00:00:fa:03`, `core.gateway: 172.22.1.1`.
+  - BESS `af_packet` over macvlan (`cniPlugin: macvlan`, `ipam: static`), `gratuitousArp.enabled: false` (`arping` sidecar lacks `CAP_NET_RAW`; `routectl` probes gateways itself), `resources.enabled: false`, `hugepage`/`sriov` disabled.
+  - `ran.subnet: 172.22.2.0/24` must differ from N3 (`bess-init` runs `ip route replace <ran.subnet> via <access.gateway>` which would overwrite the connected N3 route). MACs are pinned because BESS `route_control.py` never updates a learned MAC for an unchanged IP.
+- **SimApp / UE pool**: SimApp provisions via WebUI into MongoDB `aether`: PLMN `208/93`, slice SST `1` SD `010203`, DNN `internet`, `dns-primary: 8.8.8.8`, `ue-ip-pool: "10.60.0.1/24"` (SMF subnet `10.60.0.0/24` offset 1 → `10.60.0.1`; offset advance across unexpired sessions is normal), 10 subscribers `208930100007500`–`...7509` (keys in `values.yaml`) — no T1. Helm merge REPLACES lists: keep the complete `device-groups` item when editing `ip-domains`. Pool change later: edit `values.yaml` (sync DN route via `ue-test` T10), `helm upgrade`, then restart `simapp` + `smf` only with user approval.
+- **PFCP pitfall & recovery**: `pfcp-agent` runs `ReadTimeout:15`, `EnableHBTimer:false` and `upf-adapter` sends Association Setup only once per node activation — >15 s PFCP silence or `upf-0` restart deletes the association (`read timeout ... is the SMF still alive?`, then `no association found for NodeID` / SMF cause 72). Recovery when `upf-0` is running — **only with user approval**, `smf` FIRST, `upf-adapter` LAST (never restart `smf` right after `upf-adapter`):
+  ```bash
+  kubectl -n sdcore-5g rollout restart deployment/smf
+  kubectl -n sdcore-5g rollout status deployment/smf --timeout=180s
+  sleep 5
+  kubectl -n sdcore-5g rollout restart deployment/upf-adapter
+  kubectl -n sdcore-5g rollout status deployment/upf-adapter --timeout=180s
+  kubectl -n sdcore-5g logs statefulset/upf -c pfcp-agent --tail=50   # association setup done for new upf-adapter IP, no later read timeout
+  ```
+  Then let `ue-test` T10 recreate test pods. Restarting ONLY `smf` while `upf-0` and an already-associated `upf-adapter` keep running preserves PFCP and resets pool offset to `10.60.0.1` (user approval still required).
+- **Triage / upgrades / teardown**:
+  - `mongodb-rs-init` failed or `MongoDB rs0 is PRIMARY` missing → `kubectl -n sdcore-5g logs statefulset/mongodb` and `logs job/mongodb-rs-init`. NFs started before `rs0` PRIMARY crashloop on MongoDB — fix MongoDB, `kubectl -n sdcore-5g delete job mongodb-rs-init`, re-apply `mongodb-external.yaml`, then `helm upgrade --install` (restart NFs only with user approval).
+  - Core pods `ContainerCreating` → `n3-dummy`/`n6-dummy` missing (run `host-n3-n6-dummy.sh`) or `kube-multus-ds` OOMKilled (`kubectl -n kube-system get pods` — upstream Multus used).
+  - Values change: re-run `helm upgrade --install sdcore-5g oci://ghcr.io/omec-project/sd-core --version 6.2.0 -n sdcore-5g -f values.yaml`; apply PFCP recovery if `upf-0` restarts or PFCP drops. `helm` EROFS on `/root/.cache/helm` (this host only): set `HELM_CACHE_HOME` to a writable dir.
+  - Teardown: `helm uninstall sdcore-5g -n sdcore-5g` and `kubectl delete -f mongodb-external.yaml` (clean DB next deploy). Full wipe: `kubectl delete namespace sdcore-5g`; `ip link del n3-dummy; ip link del n6-dummy` only after all pods are gone.
+
 ## Teardown Semantics
 
 All forms are `docker compose -f <yaml> …`:

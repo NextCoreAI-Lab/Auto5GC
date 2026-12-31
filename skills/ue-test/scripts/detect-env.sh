@@ -10,8 +10,9 @@
 #   3  several running cores support the test      -> list printed, ASK the user
 #   4  no core is running at all                   -> point at core-deploy, STOP
 #
-# Identity comes from the compose working_dir label, which ends in
+# Docker core identity comes from the compose working_dir label, which ends in
 # 5gc-deployments/<vendor>/<dir> — the same target vocabulary core-deploy uses.
+# Kubernetes SD-Core (namespace sdcore-5g) is also probed and reported as sdcore/6.2.0.
 # Terminal containers (srslte / ueransim chains) are ignored, not treated as cores;
 # n3iwue shares its core's compose working_dir and is kept for n3iwf/n3iwue probing.
 set -u
@@ -25,20 +26,43 @@ case "$TEST" in
   *) echo "unknown test type: $TEST (expected entry|vonr|volte|sms)" >&2; exit 64 ;;
 esac
 
-command -v docker >/dev/null || { echo "docker not available" >&2; exit 4; }
-
 declare -A NFS=()
-while read -r n; do
-  [ -n "$n" ] || continue
-  wd=$(docker inspect "$n" --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null)
-  # terminal chains are not cores. UERANSIM chains live in ueransim/<core>/, so the
-  # working_dir ends in the CORE name, not in "ueransim" — match the path component.
-  case "$wd" in */srslte|*/srslte/*|*/ueransim|*/ueransim/*) continue ;; esac
-  case "$wd" in *5gc-deployments/*) core=${wd##*/5gc-deployments/} ;; *) continue ;; esac
-  # vendors prefix NF names differently: oai-amf, free5gc-amf, amf
-  nf=${n#oai-}; nf=${nf#free5gc-}
-  NFS[$core]="${NFS[$core]:-} $nf"
-done < <(docker ps --format '{{.Names}}')
+if command -v docker >/dev/null; then
+  while read -r n; do
+    [ -n "$n" ] || continue
+    wd=$(docker inspect "$n" --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null)
+    # terminal chains are not cores. UERANSIM chains live in ueransim/<core>/, so the
+    # working_dir ends in the CORE name, not in "ueransim" — match the path component.
+    case "$wd" in */srslte|*/srslte/*|*/ueransim|*/ueransim/*) continue ;; esac
+    case "$wd" in *5gc-deployments/*) core=${wd##*/5gc-deployments/} ;; *) continue ;; esac
+    # vendors prefix NF names differently: oai-amf, free5gc-amf, amf
+    nf=${n#oai-}; nf=${nf#free5gc-}
+    NFS[$core]="${NFS[$core]:-} $nf"
+  done < <(docker ps --format '{{.Names}}')
+fi
+
+# Kubernetes SD-Core (Helm release sdcore-5g in namespace sdcore-5g). Collect Ready
+# Deployment and StatefulSet names (upf StatefulSet -> word "upf") so probe()/has() work;
+# bare test pods ueransim/dn are Pods, not Deployments/StatefulSets, so never counted.
+KUBECTL=""
+if [ -x /usr/bin/kubectl ]; then KUBECTL=/usr/bin/kubectl
+elif command -v kubectl >/dev/null; then KUBECTL=$(command -v kubectl); fi
+if [ -n "$KUBECTL" ]; then
+  if [ -z "${KUBECONFIG:-}" ]; then
+    for kc in "${HOME:-/root}/.kube/config" /etc/kubernetes/admin.conf; do
+      [ -r "$kc" ] && { export KUBECONFIG="$kc"; break; }
+    done
+  fi
+  if [ -n "$($KUBECTL -n sdcore-5g get deploy smf -o jsonpath='{.metadata.name}' 2>/dev/null)" ]; then
+    core=sdcore/6.2.0
+    while read -r d ready; do
+      [ "${ready:-0}" -ge 1 ] 2>/dev/null && NFS[$core]="${NFS[$core]:-} $d"
+    done < <($KUBECTL -n sdcore-5g get deploy -o custom-columns='NAME:.metadata.name,READY:.status.readyReplicas' --no-headers 2>/dev/null)
+    while read -r s ready; do
+      [ "${ready:-0}" -ge 1 ] 2>/dev/null && NFS[$core]="${NFS[$core]:-} $s"
+    done < <($KUBECTL -n sdcore-5g get statefulset -o custom-columns='NAME:.metadata.name,READY:.status.readyReplicas' --no-headers 2>/dev/null)
+  fi
+fi
 
 if [ ${#NFS[@]} -eq 0 ]; then
   echo "⚠️ No core network is currently running"
