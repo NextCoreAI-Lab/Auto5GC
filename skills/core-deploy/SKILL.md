@@ -1,6 +1,6 @@
 ---
 name: core-deploy
-description: Deploy 5G/4G core network test environments from the curated assets under the repository's 5gc-deployments/ tree - OAI CN5G, free5GC, Open5GS 5G VoNR, Open5GS 4G VoLTE, Open5GS 4G VoWiFi, srsEPC (Docker compose), and SD-Core 6.2.0 (Kubernetes Helm, K8s bring-up via install-k8s.sh when needed). Use when the user asks to deploy, start, bring up, switch, or tear down a 5G/4G core, bring up K8s, or pin a version/scenario (e.g. open5gs 2.7.7, free5gc 4.3.0, vowifi 2.8.1, sdcore 6.2.0).
+description: Deploy 5G/4G core network test environments from the curated assets under the repository's 5gc-deployments/ tree - OAI CN5G, free5GC, Open5GS 5G VoNR, Open5GS 4G VoLTE, Open5GS 4G VoWiFi, srsEPC (Docker compose), and SD-Core 6.2.0 (Kubernetes Helm, K8s bring-up via install-k8s.sh when needed). Use when the user asks to deploy, start, bring up, switch, or tear down a 5G/4G core, deploy or bring up K8s (standalone K8s-only or before SD-Core), or pin a version/scenario (e.g. open5gs 2.7.7, free5gc 4.3.0, vowifi 2.8.1, sdcore 6.2.0).
 ---
 
 # 5G/EPC Core Environment Deployment
@@ -49,6 +49,7 @@ exists (`ls 5gc-deployments/<vendor>/`) and ask — never guess or improvise a p
 | `free5gc 4.2.2` / `4.2.3` (variants `-n3iwf`/`-ulcl`) / `4.3.0` (variants `-vonr`/`-vowifi`) / `latest` | `free5gc/<version>` |
 | `srsepc` | `srsepc/` (versionless) |
 | `sdcore 6.2.0` | `sdcore/6.2.0` (Kubernetes Helm — see SD-Core workflow below) |
+| `k8s` / `kubernetes` alone (no core requested) | standalone K8s only — run Kubernetes Bring-Up below and STOP there (no vendor dir, no SD-Core) |
 
 Scenario keywords may come first or last (`vowifi 2.8.1` ≡ `open5gs vowifi 2.8.1`). Teardown/switch
 requests accept the same inputs.
@@ -76,13 +77,14 @@ Work from the scenario directory (`cd` first). WebUI URLs are host-published.
 | free5GC other versions | `free5gc/4.2.2`, `free5gc/4.2.3`, `free5gc/4.2.3-n3iwf`, `free5gc/4.2.3-ulcl`, `free5gc/latest` | `docker-compose.yaml` | `docker compose up -d` | see reference.md |
 | srsEPC (standalone 4G EPC) | `srsepc/` | `docker-compose.yaml` (EPC core ONLY — no RAN containers) | `docker compose up -d` | MME `172.23.0.10:36412`, net `srs_epc_net` 172.23.0.0/24; UE pool `10.60.0.0/24`; RAN/UE chain → ue-test T3 |
 
-## Kubernetes Bring-Up (before SD-Core)
+## Kubernetes Bring-Up (standalone K8s-only or before SD-Core)
 
-SD-Core needs K8s (containerd CRI, no Docker) + Flannel + Multus + Helm running first. Details: [reference.md](reference.md).
+Installs K8s (containerd CRI, no Docker) + Flannel + Multus + Helm only — no core NF. Used for a standalone K8s request or as SD-Core's prerequisite. Details: [reference.md](reference.md).
 
 - **Cluster already Ready**: node `Ready`, `kube-flannel` and `kube-multus` DaemonSets Running, `helm version` OK → skip `install-k8s.sh` (never re-run `kubeadm init`). Use `/usr/bin/kubectl` with `KUBECONFIG=/etc/kubernetes/admin.conf` if a stale `/usr/local/bin/kubectl` shadows apt's client.
-- **Empty host**: `sudo 5gc-deployments/orchestrator/install-k8s.sh <node-ip>` — containerd, K8s v1.38, Flannel `10.244.0.0/16`, local patched Multus `5gc-deployments/orchestrator/multus-daemonset-thick.yml` (never upstream Multus) and Helm v4.3.3.
-- **Host macvlan parents**: `5gc-deployments/sdcore/6.2.0/host-n3-n6-dummy.sh` creates `n3-dummy`/`n6-dummy` (UPF macvlan parents, single-node only) — run before `upf-0` starts and after every host reboot.
+- **Empty host**: bring down running Docker core stacks first (free ports/resources), then `sudo 5gc-deployments/orchestrator/install-k8s.sh <node-ip>` — containerd, K8s v1.38, Flannel `10.244.0.0/16`, local patched Multus `5gc-deployments/orchestrator/multus-daemonset-thick.yml` (never upstream Multus) and Helm v4.3.3.
+- **Verify K8s**: `kubectl get nodes` `Ready`, all `kube-flannel` and `kube-system` pods (incl. `kube-multus-ds`) Running, `helm version` OK (`/usr/bin/kubectl` + `KUBECONFIG=/etc/kubernetes/admin.conf` if shadowed).
+- **Branch by request**: K8s-only (`k8s`/`kubernetes` without a core) → **STOP here** (no `host-n3-n6-dummy.sh`, MongoDB or Helm SD-Core). SD-Core requested → continue to SD-Core 6.2.0 below.
 
 ## Deployment Workflows
 
@@ -149,11 +151,11 @@ one MASQUERADE rule in the srsepc netns — no host route/firewall/sidecar); dep
 
 ### SD-Core 6.2.0 (Kubernetes Helm — core only)
 
-Prereq: K8s bring-up above. Run from `5gc-deployments/sdcore/6.2.0` (namespace MUST be `sdcore-5g` — MongoDB URL in `values.yaml`):
+First run **Kubernetes Bring-Up above** (brings up K8s on an empty host via `install-k8s.sh`; skips `install-k8s.sh` when K8s is already Ready), then continue below. Run from `5gc-deployments/sdcore/6.2.0` (namespace MUST be `sdcore-5g` — MongoDB URL in `values.yaml`):
 
 ```bash
 cd 5gc-deployments/sdcore/6.2.0
-./host-n3-n6-dummy.sh
+./host-n3-n6-dummy.sh   # n3-dummy/n6-dummy UPF macvlan parents (single-node); re-run after every host reboot
 kubectl apply -f mongodb-external.yaml
 kubectl -n sdcore-5g wait --for=condition=complete job/mongodb-rs-init --timeout=180s
 kubectl -n sdcore-5g logs job/mongodb-rs-init   # must print: MongoDB rs0 is PRIMARY
